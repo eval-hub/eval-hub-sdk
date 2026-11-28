@@ -166,6 +166,9 @@ module = [
     "olot",
     "packaging.*",
     "opentelemetry.*",
+    # Optional dataset conversion dependency (MlflowDatasetLoader)
+    "pandas",
+    "pandas.*",
     # Optional runtime deps detected by EnvironmentCardMetadata.capture()
     "torch",
     "torch.*",
