@@ -207,6 +207,23 @@ def _write_chunks(sink: Any, chunks: Iterator[bytes]) -> None:
         sink.write(chunk)
 
 
+def _read_error_body(resp: httpx.Response) -> bytes:
+    """Read at most ``_ERROR_BODY_LIMIT`` bytes of an error body.
+
+    ``resp.read()`` materialises the whole body before anything can truncate
+    it, so a proxy that answers a failed download with a large body would cost
+    the pod that body's size — the opposite of what the limit is for. The
+    stream is consumed only until the limit is reached; the rest is left
+    unread and the response is closed by the caller's context manager.
+    """
+    buffer = bytearray()
+    for chunk in resp.iter_bytes(_DOWNLOAD_CHUNK_SIZE):
+        buffer.extend(chunk)
+        if len(buffer) >= _ERROR_BODY_LIMIT:
+            break
+    return bytes(buffer[:_ERROR_BODY_LIMIT])
+
+
 def validate_artifact_path(artifact_path: str) -> str:
     """Normalise an artifact path relative to a run's artifact root.
 
@@ -849,9 +866,9 @@ class MlflowClient:
                 # Bound the error read: a proxy that answers an error with a
                 # large body must not turn a failed download into a memory
                 # problem.
-                raw = resp.read()
+                raw = _read_error_body(resp)
                 try:
-                    body = json.loads(raw[:_ERROR_BODY_LIMIT])
+                    body = json.loads(raw)
                 except Exception:
                     body = {}
                 raise MLflowAPIError(
@@ -859,8 +876,7 @@ class MlflowClient:
                     error_code=body.get("error_code", "UNKNOWN"),
                     message=body.get(
                         "message",
-                        raw[:_ERROR_BODY_LIMIT].decode("utf-8", "replace")
-                        or resp.reason_phrase,
+                        raw.decode("utf-8", "replace") or resp.reason_phrase,
                     ),
                 )
 

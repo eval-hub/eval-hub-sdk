@@ -29,6 +29,7 @@ from evalhub.adapter.dataset import (
     MlflowDatasetLoader,
 )
 from evalhub.adapter.mlflow import (
+    _ERROR_BODY_LIMIT,
     MLflowAPIError,
     MlflowClient,
     validate_artifact_path,
@@ -72,6 +73,20 @@ class _BrokenStream(httpx.SyncByteStream):
         raise httpx.ReadError("connection dropped mid-stream")
 
 
+class _CountingStream(httpx.SyncByteStream):
+    """An endless-looking body that records how much of it was consumed."""
+
+    def __init__(self, blocks: int, block: bytes) -> None:
+        self._blocks = blocks
+        self._block = block
+        self.served = 0
+
+    def __iter__(self) -> Any:
+        for _ in range(self._blocks):
+            self.served += len(self._block)
+            yield self._block
+
+
 class FakeMlflow(httpx.BaseTransport):
     """A tiny MLflow server: run lookup, run search, and artifact GETs."""
 
@@ -89,6 +104,7 @@ class FakeMlflow(httpx.BaseTransport):
         chunked: bool = False,
         fail_midway: bool = False,
         omit_content_length: bool = False,
+        error_body_blocks: int = 0,
     ) -> None:
         self.artifacts = artifacts or {}
         self.runs = runs if runs is not None else [_run()]
@@ -101,6 +117,8 @@ class FakeMlflow(httpx.BaseTransport):
         self.chunked = chunked
         self.fail_midway = fail_midway
         self.omit_content_length = omit_content_length
+        self.error_body_blocks = error_body_blocks
+        self.error_body_stream: _CountingStream | None = None
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
         self.search_bodies: list[dict[str, Any]] = []
         self.artifact_paths: list[str] = []
@@ -182,6 +200,15 @@ class FakeMlflow(httpx.BaseTransport):
             if path.endswith("/signed/artifact"):
                 return httpx.Response(200, content=b"from-the-bucket")
             if self.artifact_status != 200:
+                if self.error_body_blocks:
+                    # No Content-Length: the point is to see how much of the
+                    # stream the client pulls, not how much the server declares.
+                    self.error_body_stream = _CountingStream(
+                        self.error_body_blocks, b"x" * 65536
+                    )
+                    return httpx.Response(
+                        self.artifact_status, content=self.error_body_stream
+                    )
                 return httpx.Response(
                     self.artifact_status,
                     json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "absent"},
@@ -275,6 +302,29 @@ def test_download_of_a_missing_artifact_is_an_api_error_with_404() -> None:
         with pytest.raises(MLflowAPIError) as excinfo:
             client.download_artifact(RUN_ID, "absent.jsonl")
     assert excinfo.value.status_code == 404
+
+
+def test_error_body_is_read_only_up_to_the_limit() -> None:
+    """A large error body must not be buffered whole.
+
+    ``resp.read()`` would bring all 12.5 MiB of this body into memory before
+    anything could truncate it, so a proxy answering a failed download with a
+    large body would cost the pod the body's size. The read has to stop at
+    ``_ERROR_BODY_LIMIT`` instead.
+    """
+    transport = FakeMlflow(artifact_status=500, error_body_blocks=200)
+    with _client(transport) as client:
+        with pytest.raises(MLflowAPIError) as excinfo:
+            client.download_artifact(RUN_ID, "qa.jsonl")
+    assert excinfo.value.status_code == 500
+    # The message falls back to the decoded prefix of the body it did read.
+    assert str(excinfo.value).startswith("[UNKNOWN] xxx")
+    assert transport.error_body_stream is not None
+    served = transport.error_body_stream.served
+    assert served > 0
+    assert (
+        served <= _ERROR_BODY_LIMIT + 65536
+    ), f"read {served} bytes of an error body; the limit is {_ERROR_BODY_LIMIT}"
 
 
 def test_download_accepts_any_content_type() -> None:
