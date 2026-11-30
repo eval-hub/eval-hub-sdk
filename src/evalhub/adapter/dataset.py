@@ -461,6 +461,7 @@ class MlflowDatasetLoader:
             header = next(reader, None)
             if header is None:
                 return [] if not as_dataframe else _to_dataframe([])
+            _validate_csv_header(header, artifact_path)
             rows: list[dict[str, Any]] = []
             for lineno, record in enumerate(reader, start=2):
                 if len(record) != len(header):
@@ -484,6 +485,29 @@ class MlflowDatasetLoader:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _validate_csv_header(header: list[str], artifact_path: str) -> None:
+    """Refuse a header whose columns cannot become distinct keys.
+
+    The width check accepts `a,a`, and ``dict(zip(header, record))`` then keeps
+    only the last value under that key, so a field disappears without a word —
+    the same silent loss the width check refuses for extra fields. An empty name
+    has no key to land under for the same reason.
+    """
+    seen: set[str] = set()
+    for name in header:
+        if not name.strip():
+            raise DatasetFormatError(
+                f"{artifact_path} header has an empty column name; every column "
+                "needs a name to become a key"
+            )
+        if name in seen:
+            raise DatasetFormatError(
+                f"{artifact_path} header repeats the column name {name!r}; a "
+                "repeated name would keep only its last value"
+            )
+        seen.add(name)
 
 
 def _quote_filter_value(value: str) -> str:

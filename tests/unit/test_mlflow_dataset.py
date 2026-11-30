@@ -642,6 +642,28 @@ def test_load_csv_sniffs_the_delimiter() -> None:
     assert rows == [{"q": "hello", "a": "42"}]
 
 
+@pytest.mark.parametrize("payload", [b"a,a\n1,2\n", b"q,answer,q\n1,2,3\n"])
+def test_load_csv_refuses_a_repeated_column_name(payload: bytes) -> None:
+    """A repeated header name would keep only its last value.
+
+    The width check passes for ``a,a`` / ``1,2`` and ``dict(zip(...))`` then
+    returns ``{"a": "2"}``, so ``1`` disappears — the same silent loss the
+    width check refuses for extra fields.
+    """
+    transport = FakeMlflow(artifacts={"rows.csv": payload})
+    with _client(transport) as client:
+        with pytest.raises(DatasetFormatError, match="repeats the column name"):
+            MlflowDatasetLoader(client).load_csv("rows.csv", run_id=RUN_ID)
+
+
+@pytest.mark.parametrize("payload", [b"a,\n1,2\n", b",b\n1,2\n"])
+def test_load_csv_refuses_a_column_without_a_name(payload: bytes) -> None:
+    transport = FakeMlflow(artifacts={"rows.csv": payload})
+    with _client(transport) as client:
+        with pytest.raises(DatasetFormatError, match="empty column name"):
+            MlflowDatasetLoader(client).load_csv("rows.csv", run_id=RUN_ID)
+
+
 @pytest.mark.parametrize(
     "payload",
     [b"a,b\n1,2,3\n", b"a,b,c\n1,2\n", b"a,b\n1\n"],
