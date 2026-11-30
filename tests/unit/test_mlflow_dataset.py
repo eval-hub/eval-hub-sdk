@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,7 @@ class FakeMlflow(httpx.BaseTransport):
         omit_content_length: bool = False,
         error_body_blocks: int = 0,
         error_body: bytes | None = None,
+        on_artifact_get: Callable[[], None] | None = None,
     ) -> None:
         self.artifacts = artifacts or {}
         self.runs = runs if runs is not None else [_run()]
@@ -120,6 +122,7 @@ class FakeMlflow(httpx.BaseTransport):
         self.omit_content_length = omit_content_length
         self.error_body_blocks = error_body_blocks
         self.error_body = error_body
+        self.on_artifact_get = on_artifact_get
         self.error_body_stream: _CountingStream | None = None
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
         self.search_bodies: list[dict[str, Any]] = []
@@ -192,6 +195,9 @@ class FakeMlflow(httpx.BaseTransport):
             return httpx.Response(200, json={"files": files, "root_uri": "root"})
 
         if "/mlflow-artifacts/artifacts/" in path:
+            if self.on_artifact_get is not None:
+                # Hooks the transfer, so a test can act while it is running.
+                self.on_artifact_get()
             # httpx decodes url.path, so routing and artifact-name matching use
             # the decoded form; raw_path is what actually went on the wire, which
             # is where percent-encoding is visible.
@@ -1138,6 +1144,29 @@ def test_download_to_file_enforces_max_bytes_without_a_content_length(
                 RUN_ID, "big.jsonl", destination, max_bytes=len(payload) - 1
             )
     assert not destination.exists()
+
+
+def test_download_to_file_does_not_clobber_a_file_created_mid_transfer(
+    tmp_path: Path,
+) -> None:
+    """The existence check runs before the transfer, so publication must re-check.
+
+    A hard link is the atomic create-if-absent step; os.replace would have
+    silently dropped the file the other writer created while this download was
+    running, which is exactly what overwrite=False promises not to do.
+    """
+    transport = FakeMlflow(artifacts={"qa.jsonl": b"downloaded"})
+    destination = tmp_path / "qa.jsonl"
+
+    def create_concurrently() -> None:
+        destination.write_bytes(b"concurrent")
+
+    transport.on_artifact_get = create_concurrently
+    with _client(transport) as client:
+        with pytest.raises(FileExistsError, match="overwrite=True"):
+            client.download_artifact_to_file(RUN_ID, "qa.jsonl", destination)
+    assert destination.read_bytes() == b"concurrent"
+    assert list(tmp_path.glob(".*.part")) == []
 
 
 def test_download_to_file_refuses_a_traversal(tmp_path: Path) -> None:

@@ -224,6 +224,28 @@ def _read_error_body(resp: httpx.Response) -> bytes:
     return bytes(buffer[:_ERROR_BODY_LIMIT])
 
 
+def _publish(partial: Path, target: Path, *, overwrite: bool) -> None:
+    """Move a finished transfer into place, refusing to drop a concurrent file.
+
+    ``os.replace`` silently replaces whatever is at ``target``, which the
+    existence check at the start of a download cannot prevent: a transfer can run
+    for minutes, and another downloader can create the file in the meantime. A
+    hard link is the atomic create-if-absent step — it fails when the target
+    exists and leaves that file untouched — so ``overwrite=False`` publishes with
+    one. ``overwrite=True`` is a plain rename, which is what it asks for.
+    """
+    if overwrite:
+        os.replace(partial, target)
+        return
+    try:
+        os.link(partial, target)
+    except FileExistsError:
+        raise FileExistsError(
+            f"{target} already exists; pass overwrite=True to replace it"
+        ) from None
+    partial.unlink()
+
+
 def validate_artifact_path(artifact_path: str) -> str:
     """Normalise an artifact path relative to a run's artifact root.
 
@@ -997,7 +1019,7 @@ class MlflowClient:
                         handle.write(chunk)
 
                 self._stream_artifact(path, write, max_bytes=max_bytes)
-            os.replace(partial, target)
+            _publish(partial, target, overwrite=overwrite)
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
