@@ -274,7 +274,13 @@ def test_download_reads_the_workspace_scoped_artifact_path() -> None:
     ]
 
 
-def test_download_falls_back_to_experiment_and_run_ids() -> None:
+def test_download_falls_back_to_experiment_and_run_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # MLFLOW_WORKSPACE would add a workspaces/{name}/ segment to the fallback
+    # path, so the assertion below would describe the developer's shell instead
+    # of the code. The suite must pass with it exported too.
+    monkeypatch.delenv("MLFLOW_WORKSPACE", raising=False)
     transport = FakeMlflow(
         artifacts={"qa.jsonl": b"{}"},
         run_info=_run(artifact_uri="file:///var/mlruns/7/run-1/artifacts"),
