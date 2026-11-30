@@ -1106,6 +1106,26 @@ def test_loader_download_to_reports_a_missing_artifact(tmp_path: Path) -> None:
             )
 
 
+def test_loader_download_to_reports_a_missing_artifact_behind_the_listing(
+    tmp_path: Path,
+) -> None:
+    """A listing that still shows the file must not leak a raw API error.
+
+    While a run is being written the listing and the GET can disagree; the
+    buffered download maps that 404 to DatasetArtifactNotFoundError, and a caller
+    catching DatasetError has to get the same answer from the streaming path.
+    """
+    transport = FakeMlflow(artifacts={"qa.jsonl": b"{}"}, artifact_status=404)
+    destination = tmp_path / "qa.jsonl"
+    with _client(transport) as client:
+        with pytest.raises(DatasetArtifactNotFoundError, match="no artifact"):
+            MlflowDatasetLoader(client).download_to(
+                "qa.jsonl", destination, run_id=RUN_ID
+            )
+    assert not destination.exists()
+    assert list(tmp_path.glob(".*.part")) == []
+
+
 def test_loader_download_to_names_an_escaping_path(tmp_path: Path) -> None:
     transport = FakeMlflow(artifacts={"qa.jsonl": b"{}"})
     with _client(transport) as client:

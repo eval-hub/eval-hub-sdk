@@ -319,13 +319,24 @@ class MlflowDatasetLoader:
             raise DatasetArtifactNotFoundError(
                 f"run {run.run_id!r} has no artifact {artifact_path!r}"
             )
-        return self._client.download_artifact_to_file(
-            run.run_id,
-            artifact_path,
-            target,
-            overwrite=overwrite,
-            max_bytes=max_bytes,
-        )
+        try:
+            return self._client.download_artifact_to_file(
+                run.run_id,
+                artifact_path,
+                target,
+                overwrite=overwrite,
+                max_bytes=max_bytes,
+            )
+        except MLflowAPIError as err:
+            # The same mapping download() applies: the listing and the GET can
+            # disagree while a run is being written, and a caller catching
+            # DatasetError must not have to know that the streaming path leaks a
+            # raw API error for the condition the buffered path names.
+            if err.status_code == 404:
+                raise DatasetArtifactNotFoundError(
+                    f"run {run.run_id!r} has no artifact {artifact_path!r}"
+                ) from err
+            raise
 
     def download_to_ref(
         self,
