@@ -367,7 +367,18 @@ class MlflowDatasetLoader:
         experiment_name: str = "",
         run_name: str = "",
     ) -> Any:
-        """Download and deserialise, choosing the format from the suffix."""
+        """Download and deserialise, choosing the format from the suffix.
+
+        The path is validated and normalised before the suffix is read, so the
+        suffix that chooses the format is the one the download will ask for: a
+        path with surrounding whitespace or a redundant ``./`` resolves here the
+        same way it resolves in ``load_jsonl``, rather than being refused as an
+        unknown format by one entry point and accepted by the other.
+        """
+        try:
+            artifact_path = validate_artifact_path(artifact_path)
+        except ValueError as err:
+            raise DatasetPathError(str(err)) from err
         lowered = artifact_path.lower()
         if lowered.endswith((".jsonl", ".ndjson")):
             return self.load_jsonl(

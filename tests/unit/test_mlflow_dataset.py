@@ -798,6 +798,36 @@ def test_load_chooses_the_format_from_the_suffix(artifact: str, expected: Any) -
         assert MlflowDatasetLoader(client).load(artifact, run_id=RUN_ID) == expected
 
 
+@pytest.mark.parametrize(
+    ("artifact", "expected"),
+    [
+        (" qa.jsonl ", [{"q": "a"}]),
+        ("./datasets/qa.jsonl", [{"q": "a"}]),
+    ],
+)
+def test_load_normalises_the_path_before_choosing_the_format(
+    artifact: str, expected: Any
+) -> None:
+    """The explicit loaders accept these paths, so load() has to as well.
+
+    Reading the suffix from the raw argument made ``"qa.jsonl "`` an unknown
+    format even though ``load_jsonl("qa.jsonl ")`` resolves it to ``qa.jsonl``.
+    """
+    transport = FakeMlflow(artifacts={"qa.jsonl": b'{"q": "a"}\n'})
+    with _client(transport) as client:
+        assert MlflowDatasetLoader(client).load(artifact, run_id=RUN_ID) == expected
+
+
+def test_load_names_an_escaping_path_as_a_path_error() -> None:
+    transport = FakeMlflow(artifacts={"qa.jsonl": b"{}"})
+    with _client(transport) as client:
+        with pytest.raises(DatasetPathError):
+            MlflowDatasetLoader(client).load(
+                "../../../9/other/artifacts/qa.jsonl", run_id=RUN_ID
+            )
+    assert not transport.artifact_paths
+
+
 def test_load_refuses_an_unknown_suffix() -> None:
     transport = FakeMlflow(artifacts={"qa.parquet": b"PAR1"})
     with _client(transport) as client:
