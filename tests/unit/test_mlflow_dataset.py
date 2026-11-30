@@ -820,6 +820,49 @@ def test_dataset_ref_encodes_the_reference_rules() -> None:
         DatasetRef("datasets/qa.jsonl", experiment_name="exp")
 
 
+def test_loader_resolves_the_run_a_dataset_ref_names() -> None:
+    transport = FakeMlflow(artifacts={"datasets/qa.jsonl": b"{}"})
+    ref = DatasetRef(
+        "datasets/qa.jsonl",
+        experiment_name="my-custom-datasets",
+        run_name="qa-pairs-v3",
+    )
+    with _client(transport) as client:
+        run = MlflowDatasetLoader(client).resolve_ref(ref)
+    assert run.run_id == RUN_ID
+    # Resolution goes through the same name search the keyword form uses.
+    assert transport.search_bodies[0]["filter"] == (
+        "attributes.run_name = 'qa-pairs-v3'"
+    )
+
+
+def test_loader_loads_a_dataset_ref() -> None:
+    transport = FakeMlflow(artifacts={"datasets/qa.jsonl": b'{"q": "a"}\n'})
+    ref = DatasetRef(
+        "datasets/qa.jsonl",
+        experiment_name="my-custom-datasets",
+        run_name="qa-pairs-v3",
+    )
+    with _client(transport) as client:
+        assert MlflowDatasetLoader(client).load_ref(ref) == [{"q": "a"}]
+
+
+def test_loader_downloads_the_bytes_a_dataset_ref_names() -> None:
+    transport = FakeMlflow(artifacts={"datasets/qa.jsonl": b'{"q": "a"}\n'})
+    ref = DatasetRef("datasets/qa.jsonl", run_id=RUN_ID)
+    with _client(transport) as client:
+        assert MlflowDatasetLoader(client).download_ref(ref) == b'{"q": "a"}\n'
+
+
+def test_loader_streams_a_dataset_ref_to_a_file(tmp_path: Path) -> None:
+    transport = FakeMlflow(artifacts={"datasets/qa.jsonl": b'{"q": "a"}\n'})
+    ref = DatasetRef("datasets/qa.jsonl", run_id=RUN_ID)
+    destination = tmp_path / "staged" / "qa.jsonl"
+    with _client(transport) as client:
+        written = MlflowDatasetLoader(client).download_to_ref(ref, destination)
+    assert written.read_bytes() == b'{"q": "a"}\n'
+
+
 # ---------------------------------------------------------------------------
 # Boundary: an artifact path is confined to the run it names
 # ---------------------------------------------------------------------------

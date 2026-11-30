@@ -173,6 +173,19 @@ class MlflowDatasetLoader:
             )
         return max(matches, key=lambda run: run.start_time)
 
+    def resolve_ref(self, ref: DatasetRef) -> RunInfo:
+        """Resolve the run a :class:`DatasetRef` names.
+
+        The same resolution the keyword forms use, so a caller that holds the
+        location as configuration carries one object instead of repeating three
+        keywords at every call.
+        """
+        return self.resolve_run(
+            run_id=ref.run_id,
+            experiment_name=ref.experiment_name,
+            run_name=ref.run_name,
+        )
+
     def _search_by_run_name(self, experiment_id: str, run_name: str) -> list[RunInfo]:
         """Search an experiment for a run name, across MLflow's two spellings.
 
@@ -243,6 +256,15 @@ class MlflowDatasetLoader:
                 ) from err
             raise
 
+    def download_ref(self, ref: DatasetRef) -> bytes:
+        """Download the dataset a :class:`DatasetRef` names, as raw bytes."""
+        return self.download(
+            ref.artifact_path,
+            run_id=ref.run_id,
+            experiment_name=ref.experiment_name,
+            run_name=ref.run_name,
+        )
+
     def _artifact_exists(self, run_id: str, artifact_path: str) -> bool:
         """Whether the run lists a file at the artifact path."""
         parent, _, basename = artifact_path.rpartition("/")
@@ -305,6 +327,25 @@ class MlflowDatasetLoader:
             max_bytes=max_bytes,
         )
 
+    def download_to_ref(
+        self,
+        ref: DatasetRef,
+        destination: str | Path,
+        *,
+        overwrite: bool = False,
+        max_bytes: int | None = None,
+    ) -> Path:
+        """Stream the dataset a :class:`DatasetRef` names to a file."""
+        return self.download_to(
+            ref.artifact_path,
+            destination,
+            run_id=ref.run_id,
+            experiment_name=ref.experiment_name,
+            run_name=ref.run_name,
+            overwrite=overwrite,
+            max_bytes=max_bytes,
+        )
+
     # -- deserialisation -------------------------------------------------
 
     def load(
@@ -341,6 +382,19 @@ class MlflowDatasetLoader:
         raise DatasetFormatError(
             f"cannot infer a format from {artifact_path!r}; use load_jsonl, "
             "load_json, or load_csv explicitly"
+        )
+
+    def load_ref(self, ref: DatasetRef) -> Any:
+        """Download and deserialise the dataset a :class:`DatasetRef` names.
+
+        The format is chosen from the ref's artifact suffix, exactly as
+        :meth:`load` chooses it.
+        """
+        return self.load(
+            ref.artifact_path,
+            run_id=ref.run_id,
+            experiment_name=ref.experiment_name,
+            run_name=ref.run_name,
         )
 
     def load_jsonl(

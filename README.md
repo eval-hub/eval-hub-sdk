@@ -371,6 +371,9 @@ def run_benchmark_job(self, config, callbacks):
 
 `load_jsonl`, `load_json`, and `load_csv` are explicit; `load()` chooses between
 them from the artifact's suffix. A dataset can also be named by `run_id` alone.
+A caller that holds the location as configuration can build a `DatasetRef` once
+and pass it to `load_ref`, `download_ref`, or `download_to_ref` instead of
+repeating the keywords at every call.
 When several runs share a name — what re-running a dataset preparation job looks
 like — the most recently started one wins, so a provider follows the newest
 generation without tracking ids.
