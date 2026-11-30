@@ -44,16 +44,10 @@ def test_file_artifact_round_trip(
                 ("nested/empty.bin", empty, b""),
             ):
                 client.upload_artifact_file(run_id, destination, file)
-                run = client.get_run(run_id)
-                path = client._artifact_server_path(
-                    run.artifact_uri,
-                    destination,
-                    experiment_id=run.experiment_id,
-                    run_id=run.run_id,
-                )
-                response = client._client.get(f"{mlflow_server}{path}")
-                response.raise_for_status()
-                assert response.content == expected
+                # download_artifact resolves the run's artifact root itself, so
+                # the round trip exercises the public API rather than repeating
+                # the path arithmetic the client is supposed to own.
+                assert client.download_artifact(run_id, destination) == expected
     assert source.read_bytes() == payload
     assert empty.exists()
 

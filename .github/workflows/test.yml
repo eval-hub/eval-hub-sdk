@@ -28,6 +28,28 @@ jobs:
       run: |
         uv run pytest -m unit --cov=src/evalhub --cov-report=term-missing --cov-report=xml
 
+  integration:
+    # The integration suite starts its own MLflow server through the
+    # mlflow_server fixture, so this job needs no service container and no
+    # orchestration: the same `pytest -m integration` runs locally. It is
+    # blocking, unlike the E2E job, because it is hermetic and it is the only
+    # check that the hand-written REST client matches what a real MLflow serves.
+    name: "Integration: datasets from MLflow artifacts"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+    - name: Set up uv
+      uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+      with:
+        enable-cache: true
+        cache-dependency-glob: "uv.lock"
+    - name: Set up Python
+      run: uv python install ${{ env.MIN_PY_VER }}
+    - name: Install dependencies
+      run: uv sync --all-extras --python ${{ env.MIN_PY_VER }}
+    - name: Run integration tests
+      run: uv run pytest -m integration --no-cov
+
   lint:
     runs-on: ubuntu-latest
     steps:

@@ -345,11 +345,130 @@ constructors and lists remain supported. No experiment means `save()` returns
 Adapters in separate repositories can replace artifact `file.read_bytes()`
 calls with `MlflowFileArtifact` references after a release containing this API.
 
-The E2E suite includes uploads and downloads against a local MLflow server:
+#### Reading datasets from MLflow artifacts
+
+Custom evaluation datasets can live in MLflow and be read at job time instead of
+being baked into the image or staged from a bucket. `MlflowDatasetLoader` resolves
+a dataset by run and artifact path, downloads it, and returns plain Python
+objects, so the same dataset feeds lm-eval, Inspect, or a hand-written loop:
+
+```python
+from evalhub.adapter.dataset import MlflowDatasetLoader
+from evalhub.adapter.mlflow import MlflowClient
+
+
+def run_benchmark_job(self, config, callbacks):
+    with MlflowClient() as client:
+        loader = MlflowDatasetLoader(client)
+        rows = loader.load_jsonl(
+            experiment_name="my-custom-datasets",
+            run_name="qa-pairs-v3",
+            artifact_path="datasets/qa_pairs.jsonl",
+        )
+    # rows: list[dict]; evaluate them with any framework
+    ...
+```
+
+`load_jsonl`, `load_json`, and `load_csv` are explicit; `load()` chooses between
+them from the artifact's suffix. A dataset can also be named by `run_id` alone.
+A caller that holds the location as configuration can build a `DatasetRef` once
+and pass it to `load_ref`, `download_ref`, or `download_to_ref` instead of
+repeating the keywords at every call.
+When several runs share a name — what re-running a dataset preparation job looks
+like — the most recently started one wins, so a provider follows the newest
+generation without tracking ids.
+
+The client is injected rather than built from settings: the adapter owns its
+lifetime, credentials, and workspace, and the loader reads no environment.
+
+Failures raise subclasses of `DatasetError`: `DatasetRunNotFoundError`
+(experiment or run absent), `DatasetArtifactNotFoundError` (run present, no file
+at that path), `DatasetFormatError` (malformed JSONL/JSON/CSV, with the offending
+line named), and `DatasetOptionalDependencyError`. Existence is decided from the
+run's artifact listing before download, because MLflow reports a missing artifact
+as 404 on some backends and as a 500 carrying the store's errno on others.
+
+`load_csv(..., as_dataframe=True)` returns a `pandas.DataFrame` and needs pandas,
+which stays an optional dependency; without it, the call raises
+`DatasetOptionalDependencyError` rather than importing lazily and failing
+elsewhere. Values are not coerced: a CSV cell is a string.
+
+#### Downloading an artifact without parsing it
+
+`MlflowDatasetLoader` returns Python objects, which means the whole artifact is
+in memory and, for JSONL, in a list of dicts. A dataset too large for that should
+be streamed to disk instead: `download_to` keeps the run resolution and the
+existence check and drops the parsing entirely, and the bytes are written in
+64 KiB chunks, so a file larger than the pod's memory limit downloads.
+
+```python
+with MlflowClient() as client:
+    path = MlflowDatasetLoader(client).download_to(
+        "datasets/huge.jsonl",
+        "/test_data/huge.jsonl",
+        experiment_name="my-custom-datasets",
+        run_name="qa-pairs-v3",
+    )
+# hand the path to whichever framework already knows how to read a file
+```
+
+Measured against a local MLflow with a 200 MiB artifact: streaming held peak RSS
+to +1 MiB, while `download_artifact` (which returns `bytes`) took +200 MiB. Use
+`MlflowClient.download_artifact_to_file` to skip the loader and address a run id
+directly.
+
+The file appears complete or not at all — the transfer goes to a temporary
+`.part` file in the destination directory and is renamed on success, so a dropped
+connection cannot leave a truncated dataset that looks usable. An existing
+destination is refused unless `overwrite=True`, and `max_bytes` caps the size
+from `Content-Length` when the server sends one and while streaming otherwise.
+
+Streaming removes the memory constraint, not the clock: a download is still
+bounded by the client timeout, and inside a job pod by the sidecar's MLflow HTTP
+timeout (30 seconds by default, overridable through `mlflow.http_timeout`).
+
+#### Deployment note: workspace-scoped MLflow
+
+In a job pod `MLFLOW_TRACKING_URI` points at the sidecar, which injects the
+ServiceAccount token and forwards the request, so an adapter needs no credentials
+of its own: `MlflowClient()` picks both up from the environment. If the job also
+sets `MLFLOW_WORKSPACE`, every call carries `X-MLFLOW-WORKSPACE` and the server's
+workspace authorisation decides what it may read.
+
+A server without workspace support answers `FEATURE_DISABLED` (HTTP 500) to any
+request carrying that header, so the two must agree: a workspace-capable MLflow
+(the ODH fork) with `MLFLOW_WORKSPACE` set, or neither. The SDK deliberately does
+not retry such a request without the header — dropping the workspace would read
+the server's default scope instead of failing, which is the outcome multi-tenant
+deployments must not have.
+
+`MlflowClient` gained the two primitives this rests on:
+`download_artifact(run_id, artifact_path) -> bytes` and
+`search_runs(experiment_ids, filter_string, max_results, order_by) -> list[RunInfo]`.
+
+The E2E and integration suites include uploads and downloads against a local
+MLflow server, started by the `mlflow_server` fixture in `tests/conftest.py`:
 
 ```bash
-make test-e2e
+make test-integration   # dataset reads, no cluster required
+make test-e2e           # full stack, needs kind and an OCI registry
 ```
+
+Workspace scoping is covered too: `tests/integration/test_mlflow_workspaces.py`
+starts a second server with `--enable-workspaces` and asserts that a client
+naming one workspace cannot see another's runs, searches, or artifacts, and that
+the server rejects an artifact path naming a different workspace. One test in
+that file asserts the opposite — that claiming a workspace in the header reads it
+— so the isolation tests are not mistaken for a tenancy guarantee: MLflow has no
+caller identity, and in the product the check is the SubjectAccessReview that
+`kubernetes-auth` performs on that header. Only a cluster test can exercise that.
+
+The CI `integration` job runs `pytest -m integration` as a plain step: the
+fixture starts MLflow on a free port with a temporary SQLite backend and artifact
+directory, so there is no service container to orchestrate and no chance of the
+job testing a different MLflow version than the dev dependencies pin. The
+hand-written REST client is only meaningful if a real server answers it, which is
+why this job is blocking while the E2E job is not.
 
 MLflow 3.10.* is pinned in the dev dependency group in `pyproject.toml` to keep
 the E2E test exercising its Content-Length requirement.

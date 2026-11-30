@@ -11,19 +11,22 @@ from __future__ import annotations
 
 import base64
 import datetime
+import io
 import json
 import logging
 import mimetypes
 import os
 import re
+import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -35,6 +38,15 @@ _API = "/api/2.0/mlflow"
 _API_V3 = "/api/3.0/mlflow"
 # MLflow Artifacts server base path (separate from tracking API)
 _ARTIFACTS_API = "/api/2.0/mlflow-artifacts/artifacts"
+# Search runs answers at most this many rows per page; a bigger request is
+# rejected rather than truncated, so the client pages and concatenates.
+_SEARCH_PAGE_LIMIT = 1000
+# Artifact download chunk size. Matches the upload read size so a large artifact
+# costs the same bounded memory in either direction (64 KiB).
+_DOWNLOAD_CHUNK_SIZE = 65536
+# How much of an error response body to read, so a large error body cannot turn a
+# failed download into a memory problem.
+_ERROR_BODY_LIMIT = 8192
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +188,109 @@ def _is_resource_already_exists(err: Exception) -> bool:
     return (
         isinstance(err, MLflowAPIError) and err.error_code == "RESOURCE_ALREADY_EXISTS"
     )
+
+
+def _content_length(value: str | None) -> int | None:
+    """Parse a Content-Length header, or None when absent or unusable."""
+    if not value:
+        return None
+    try:
+        length = int(value)
+    except ValueError:
+        return None
+    return length if length >= 0 else None
+
+
+def _write_chunks(sink: Any, chunks: Iterator[bytes]) -> None:
+    """Collect a chunk iterator into a writable object."""
+    for chunk in chunks:
+        sink.write(chunk)
+
+
+def _read_error_body(resp: httpx.Response) -> bytes:
+    """Read at most ``_ERROR_BODY_LIMIT`` bytes of an error body.
+
+    ``resp.read()`` materialises the whole body before anything can truncate
+    it, so a proxy that answers a failed download with a large body would cost
+    the pod that body's size — the opposite of what the limit is for. The
+    stream is consumed only until the limit is reached; the rest is left
+    unread and the response is closed by the caller's context manager.
+    """
+    buffer = bytearray()
+    for chunk in resp.iter_bytes(_DOWNLOAD_CHUNK_SIZE):
+        buffer.extend(chunk)
+        if len(buffer) >= _ERROR_BODY_LIMIT:
+            break
+    return bytes(buffer[:_ERROR_BODY_LIMIT])
+
+
+def _publish(partial: Path, target: Path, *, overwrite: bool) -> None:
+    """Move a finished transfer into place, refusing to drop a concurrent file.
+
+    ``os.replace`` silently replaces whatever is at ``target``, which the
+    existence check at the start of a download cannot prevent: a transfer can run
+    for minutes, and another downloader can create the file in the meantime. A
+    hard link is the atomic create-if-absent step — it fails when the target
+    exists and leaves that file untouched — so ``overwrite=False`` publishes with
+    one. ``overwrite=True`` is a plain rename, which is what it asks for.
+    """
+    if overwrite:
+        os.replace(partial, target)
+        return
+    try:
+        os.link(partial, target)
+    except FileExistsError:
+        raise FileExistsError(
+            f"{target} already exists; pass overwrite=True to replace it"
+        ) from None
+    partial.unlink()
+
+
+def validate_artifact_path(artifact_path: str) -> str:
+    """Normalise an artifact path relative to a run's artifact root.
+
+    A ``..`` segment is refused rather than resolved. The artifacts server builds
+    a filesystem/object-store path from this value and does not confine it to the
+    run's own directory, so ``"../../../<other-experiment>/<other-run>/artifacts/x"``
+    reads — and with an upload, overwrites — another run's artifacts. Run and
+    experiment ids are not secrets (they appear in dashboards, job results, and
+    logs), so that is a real cross-run boundary, not a theoretical one.
+
+    Leading slashes are dropped because a caller means "relative to the run
+    root" either way, and repeated slashes are collapsed so the same path has one
+    spelling.
+    """
+    artifact_path = artifact_path.strip()
+    if "\x00" in artifact_path:
+        raise ValueError("artifact path must not contain a NUL byte")
+    if "\\" in artifact_path:
+        raise ValueError(
+            f"artifact path must use '/' separators, got {artifact_path!r}"
+        )
+    segments: list[str] = []
+    for segment in artifact_path.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            raise ValueError(
+                "artifact path must not contain '..': "
+                f"{artifact_path!r} would escape the run's artifact root"
+            )
+        segments.append(segment)
+    if not segments:
+        raise ValueError(f"artifact path is empty: {artifact_path!r}")
+    resolved = "/".join(segments)
+    # The path is about to be percent-encoded into a URL, and MLflow decodes it
+    # again on arrival, so a caller could hand over "%2e%2e" that only becomes
+    # ".." after decoding. Current servers reject that (HTTP 400), but a guard
+    # that depends on the server's version is no guard.
+    decoded = unquote(resolved)
+    if decoded != resolved and any(segment == ".." for segment in decoded.split("/")):
+        raise ValueError(
+            "artifact path must not encode '..': "
+            f"{artifact_path!r} would escape the run's artifact root"
+        )
+    return resolved
 
 
 def _detect_ca_bundle() -> Path | None:
@@ -425,16 +540,7 @@ class MlflowClient:
             body["tags"] = [{"key": k, "value": v} for k, v in tags.items()]
 
         data = self._post("/runs/create", body)
-        run = data.get("run", {}).get("info", {})
-        return RunInfo(
-            run_id=run.get("run_id", ""),
-            experiment_id=run.get("experiment_id", ""),
-            run_name=run.get("run_name", ""),
-            status=run.get("status", "RUNNING"),
-            start_time=run.get("start_time", 0),
-            artifact_uri=run.get("artifact_uri", ""),
-            lifecycle_stage=run.get("lifecycle_stage", ""),
-        )
+        return self._run_info(data.get("run", {}).get("info", {}))
 
     def update_run(
         self,
@@ -539,20 +645,78 @@ class MlflowClient:
 
     # -- Run operations -----------------------------------------------------
 
+    @staticmethod
+    def _run_info(raw: dict[str, Any]) -> RunInfo:
+        """Map a ``run.info`` payload onto RunInfo.
+
+        Shared by ``get_run`` and ``search_runs``: both return the same object,
+        so a caller can search for a run and then read it without converting.
+        """
+        return RunInfo(
+            run_id=raw.get("run_id", ""),
+            experiment_id=raw.get("experiment_id", ""),
+            run_name=raw.get("run_name", ""),
+            status=raw.get("status", ""),
+            start_time=raw.get("start_time", 0),
+            end_time=raw.get("end_time", 0),
+            artifact_uri=raw.get("artifact_uri", ""),
+            lifecycle_stage=raw.get("lifecycle_stage", ""),
+        )
+
     def get_run(self, run_id: str) -> RunInfo:
         """Fetch run metadata by run_id."""
         data = self._get("/runs/get", {"run_id": run_id})
-        run = data.get("run", {}).get("info", {})
-        return RunInfo(
-            run_id=run.get("run_id", ""),
-            experiment_id=run.get("experiment_id", ""),
-            run_name=run.get("run_name", ""),
-            status=run.get("status", ""),
-            start_time=run.get("start_time", 0),
-            end_time=run.get("end_time", 0),
-            artifact_uri=run.get("artifact_uri", ""),
-            lifecycle_stage=run.get("lifecycle_stage", ""),
-        )
+        return self._run_info(data.get("run", {}).get("info", {}))
+
+    def search_runs(
+        self,
+        experiment_ids: Iterable[str],
+        filter_string: str = "",
+        max_results: int = 1000,
+        order_by: Iterable[str] = (),
+    ) -> list[RunInfo]:
+        """Search runs in the given experiments and return their metadata.
+
+        ``filter_string`` uses the MLflow search grammar, e.g.
+        ``"attributes.status = 'FINISHED'"`` or a tag comparison on
+        ``mlflow.runName``. An empty filter matches every run. ``max_results`` caps the total returned across pages; the
+        server pages internally, so a large cap costs one request per page.
+        ``order_by`` takes MLflow order clauses such as
+        ``"attributes.start_time DESC"``.
+        """
+        if max_results < 1:
+            raise ValueError("max_results must be >= 1")
+        ids = [str(experiment_id) for experiment_id in experiment_ids]
+        if not ids:
+            raise ValueError("at least one experiment_id is required")
+
+        runs: list[RunInfo] = []
+        page_token = ""
+        # Materialised once: an iterator over the order clauses would be consumed
+        # by the first request, so the later pages would be ordered by MLflow's
+        # default (descending start_time) instead of what the caller asked for.
+        ordering = list(order_by)
+        while True:
+            body: dict[str, Any] = {
+                "experiment_ids": ids,
+                "max_results": min(max_results - len(runs), _SEARCH_PAGE_LIMIT),
+            }
+            if filter_string:
+                body["filter"] = filter_string
+            if ordering:
+                body["order_by"] = ordering
+            if page_token:
+                body["page_token"] = page_token
+
+            data = self._post("/runs/search", body)
+            for run in data.get("runs", []):
+                runs.append(self._run_info(run.get("info", {})))
+                if len(runs) >= max_results:
+                    return runs
+
+            page_token = data.get("next_page_token", "") or ""
+            if not page_token or not data.get("runs"):
+                return runs
 
     # -- Artifact operations ------------------------------------------------
 
@@ -564,7 +728,14 @@ class MlflowClient:
         experiment_id: str = "",
         run_id: str = "",
     ) -> str:
-        """Compute the PUT path for the MLflow Artifacts server from a run's artifact_uri.
+        """Compute an MLflow Artifacts server path from a run's artifact_uri.
+
+        The same path addresses an artifact for both PUT (upload) and GET
+        (download): the artifacts server serves what the upload wrote.
+
+        The caller's path is validated first (see ``validate_artifact_path``), so
+        this resolves inside one run's artifact root and cannot be steered into
+        another run's — or another workspace's — directory.
 
         The ODH fork embeds workspace-scoped paths in ``artifact_uri``::
 
@@ -580,25 +751,30 @@ class MlflowClient:
         to ``{experiment_id}/{run_id}/artifacts/{path}``, adding the
         ``workspaces/{name}/`` prefix only when ``MLFLOW_WORKSPACE`` is set.
         """
-        artifact_path = artifact_path.lstrip("/")
+        artifact_path = validate_artifact_path(artifact_path)
+        # Percent-encode the caller's path before it is interpolated into a URL:
+        # a '#' would start a fragment, so the GET would ask for everything
+        # before it, and a '?' would turn the rest into a query string. '/' keeps
+        # its meaning as a separator. The server decodes the path again, which is
+        # why validate_artifact_path already refuses a '%2e%2e' that only becomes
+        # '..' after decoding.
+        encoded = quote(artifact_path, safe="/")
         anchor = f"{_ARTIFACTS_API}/"
 
         if artifact_uri.startswith("mlflow-artifacts:/"):
             path = artifact_uri.removeprefix("mlflow-artifacts:/")
             run_root = path.lstrip("/")
-            return f"{_ARTIFACTS_API}/{run_root}/{artifact_path}"
+            return f"{_ARTIFACTS_API}/{run_root}/{encoded}"
 
         if anchor in artifact_uri:
             run_root = artifact_uri.split(anchor, 1)[1].rstrip("/")
-            return f"{_ARTIFACTS_API}/{run_root}/{artifact_path}"
+            return f"{_ARTIFACTS_API}/{run_root}/{encoded}"
 
         if experiment_id and run_id:
             workspace = os.environ.get("MLFLOW_WORKSPACE")
             if workspace:
-                return f"{_ARTIFACTS_API}/workspaces/{workspace}/{experiment_id}/{run_id}/artifacts/{artifact_path}"
-            return (
-                f"{_ARTIFACTS_API}/{experiment_id}/{run_id}/artifacts/{artifact_path}"
-            )
+                return f"{_ARTIFACTS_API}/workspaces/{workspace}/{experiment_id}/{run_id}/artifacts/{encoded}"
+            return f"{_ARTIFACTS_API}/{experiment_id}/{run_id}/artifacts/{encoded}"
 
         raise ValueError(
             f"Cannot resolve artifact upload path from artifact_uri={artifact_uri!r}; "
@@ -647,6 +823,7 @@ class MlflowClient:
         When supplying an iterable, ``content_length`` can specify its known
         total byte length without buffering it.
         """
+        validate_artifact_path(artifact_path)
         run_info = self.get_run(run_id)
         path = self._artifact_server_path(
             run_info.artifact_uri,
@@ -685,6 +862,171 @@ class MlflowClient:
                 content_type,
                 content_length=os.fstat(f.fileno()).st_size,
             )
+
+    def _stream_artifact(
+        self,
+        path: str,
+        sink: Callable[[Iterator[bytes]], None],
+        *,
+        max_bytes: int | None = None,
+    ) -> int:
+        """Stream an artifact GET into ``sink``, following redirects.
+
+        A server backed by an object store answers with a redirect to a
+        presigned URL, so redirects must be followed here; the default httpx
+        behaviour would return the 307 body instead of the artifact. The
+        ``Accept`` header is relaxed because the client sends
+        ``application/json`` by default and a CSV artifact is not JSON.
+
+        The body is handed over in chunks and never assembled in memory, which
+        is what makes a multi-gigabyte artifact safe to download: the sink
+        decides whether it becomes bytes or a file. ``max_bytes`` is checked
+        against ``Content-Length`` before the first chunk and enforced again
+        while streaming, for servers that do not send a length.
+        """
+        url = f"{self._tracking_uri}{path}"
+        logger.debug("GET artifact url=%s", url)
+        with self._client.stream(
+            "GET",
+            url,
+            headers={"Accept": "*/*"},
+            follow_redirects=True,
+        ) as resp:
+            if not (200 <= resp.status_code < 300):
+                # Bound the error read: a proxy that answers an error with a
+                # large body must not turn a failed download into a memory
+                # problem.
+                raw = _read_error_body(resp)
+                try:
+                    decoded = json.loads(raw)
+                except Exception:
+                    decoded = None
+                # JSON is not necessarily an object: `[]`, `null` and a bare
+                # number all decode, and .get() on them would surface as an
+                # AttributeError rather than the API error the caller handles.
+                body = decoded if isinstance(decoded, dict) else {}
+                raise MLflowAPIError(
+                    status_code=resp.status_code,
+                    error_code=body.get("error_code", "UNKNOWN"),
+                    message=body.get(
+                        "message",
+                        raw.decode("utf-8", "replace") or resp.reason_phrase,
+                    ),
+                )
+
+            declared = _content_length(resp.headers.get("Content-Length"))
+            if max_bytes is not None and declared is not None and declared > max_bytes:
+                raise ValueError(
+                    f"artifact {path!r} is {declared} bytes, over the "
+                    f"max_bytes limit of {max_bytes}"
+                )
+
+            state = {"total": 0}
+
+            def counted() -> Iterator[bytes]:
+                for chunk in resp.iter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                    state["total"] += len(chunk)
+                    if max_bytes is not None and state["total"] > max_bytes:
+                        raise ValueError(
+                            f"artifact {path!r} exceeded the max_bytes limit of "
+                            f"{max_bytes} while downloading"
+                        )
+                    yield chunk
+
+            sink(counted())
+            return state["total"]
+
+    def _get_artifact_bytes(self, path: str, max_bytes: int | None = None) -> bytes:
+        """Raw GET against the MLflow Artifacts server, in one buffer."""
+        buffer = io.BytesIO()
+        self._stream_artifact(
+            path, lambda chunks: _write_chunks(buffer, chunks), max_bytes=max_bytes
+        )
+        return buffer.getvalue()
+
+    def download_artifact(self, run_id: str, artifact_path: str) -> bytes:
+        """Download one artifact from a run and return its raw bytes.
+
+        ``artifact_path`` is relative to the run's artifact root and is the
+        same value ``upload_artifact`` takes, so a file written as
+        ``"datasets/qa.jsonl"`` is read back with the same path. An absent
+        artifact raises ``MLflowAPIError`` with ``status_code == 404``.
+        """
+        validate_artifact_path(artifact_path)
+        run_info = self.get_run(run_id)
+        path = self._artifact_server_path(
+            run_info.artifact_uri,
+            artifact_path,
+            experiment_id=run_info.experiment_id,
+            run_id=run_info.run_id,
+        )
+        content = self._get_artifact_bytes(path)
+        logger.debug("Downloaded artifact %s for run %s", artifact_path, run_id)
+        return content
+
+    def download_artifact_to_file(
+        self,
+        run_id: str,
+        artifact_path: str,
+        destination: str | Path,
+        *,
+        overwrite: bool = False,
+        max_bytes: int | None = None,
+    ) -> Path:
+        """Download one artifact straight to a file, without buffering it.
+
+        The bytes are streamed to disk in chunks, so an artifact larger than the
+        pod's memory limit still downloads; use this instead of
+        ``download_artifact`` for anything that is not small.
+
+        The file appears complete or not at all: the download goes to a
+        temporary file in the destination directory and is renamed on success, so
+        a failed or interrupted transfer cannot leave a truncated artifact that
+        looks like a usable one. ``overwrite=False`` refuses to replace an
+        existing file rather than silently discarding a previous download.
+        ``max_bytes`` caps the size, checked from ``Content-Length`` when the
+        server sends one and enforced while streaming otherwise.
+        """
+        target = Path(destination)
+        if target.exists() and not overwrite:
+            raise FileExistsError(
+                f"{target} already exists; pass overwrite=True to replace it"
+            )
+        if target.is_dir():
+            raise IsADirectoryError(f"{target} is a directory")
+        validate_artifact_path(artifact_path)
+        run_info = self.get_run(run_id)
+        path = self._artifact_server_path(
+            run_info.artifact_uri,
+            artifact_path,
+            experiment_id=run_info.experiment_id,
+            run_id=run_info.run_id,
+        )
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".part",
+            delete=False,
+        )
+        partial = Path(handle.name)
+        try:
+            with handle:
+
+                def write(chunks: Iterator[bytes]) -> None:
+                    for chunk in chunks:
+                        handle.write(chunk)
+
+                self._stream_artifact(path, write, max_bytes=max_bytes)
+            _publish(partial, target, overwrite=overwrite)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        logger.debug(
+            "Downloaded artifact %s for run %s to %s", artifact_path, run_id, target
+        )
+        return target
 
     def list_artifacts(self, run_id: str, path: str = "") -> list[ArtifactInfo]:
         """List artifacts for a run, optionally scoped to a sub-path."""

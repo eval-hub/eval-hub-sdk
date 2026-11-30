@@ -6,6 +6,10 @@ pre-commit:
 test:
 	uv run pytest -m unit --color=yes -ra
 
+.PHONY: test-integration
+test-integration:
+	uv run pytest -m integration --color=yes -ra
+
 .PHONY: test-e2e
 test-e2e:
 	uv run uv pip show eval-hub-server
