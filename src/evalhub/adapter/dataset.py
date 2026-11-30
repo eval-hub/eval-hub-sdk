@@ -482,13 +482,29 @@ class MlflowDatasetLoader:
 
 
 def _quote_filter_value(value: str) -> str:
-    """Quote a value for an MLflow search filter.
+    """Quote a run name for an MLflow search filter.
 
-    MLflow's search grammar uses single-quoted string literals, so the two
-    characters that would end or escape one are backslash-escaped.
+    MLflow's grammar strips the enclosing quotes and does not unescape what is
+    inside them (``SearchUtils._trim_ends`` is ``value[1:-1]``), so a
+    backslash-escaped quote changes the value being compared: a filter of
+    ``'Bob\\'s dataset'`` searches for ``Bob\\'s dataset``, and a run that
+    exists is reported as missing. The literal is therefore delimited with
+    whichever quote character the name does not contain — double quotes when it
+    holds an apostrophe — and a name holding both has no spelling in the
+    grammar at all.
+
+    A backslash is passed through unchanged: it is only special when it
+    precedes the character delimiting the literal, and that character is
+    excluded by construction.
     """
-    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-    return f"'{escaped}'"
+    if "'" not in value:
+        return f"'{value}'"
+    if '"' not in value:
+        return f'"{value}"'
+    raise ValueError(
+        f"run name {value!r} contains both a single and a double quote and "
+        "cannot be written in an MLflow search filter; pass run_id instead"
+    )
 
 
 def _reject_json_constant(name: str) -> Any:

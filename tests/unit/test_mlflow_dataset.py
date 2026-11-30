@@ -505,15 +505,54 @@ def test_loader_requires_a_run_reference() -> None:
             MlflowDatasetLoader(client).resolve_run(experiment_name="only-experiment")
 
 
-def test_loader_quotes_filter_values() -> None:
+def test_loader_delimits_a_run_name_with_an_apostrophe() -> None:
+    """An apostrophe is delimited with double quotes, not backslash-escaped.
+
+    MLflow strips the filter's quotes and does not unescape the value, so
+    ``'Bob\\'s dataset'`` would search for the literal backslash and report the
+    run as missing. Checked against MLflow's own parser:
+    ``SearchUtils.parse_search_filter`` returns ``Bob's dataset`` for the
+    double-quoted form and ``Bob\\'s dataset`` for the escaped one.
+    """
+    transport = FakeMlflow(
+        artifacts={"qa.jsonl": b"{}"}, search_sequence=[[], [_run()]]
+    )
+    with _client(transport) as client:
+        MlflowDatasetLoader(client).resolve_run(
+            experiment_name="my-custom-datasets", run_name="Bob's dataset"
+        )
+    # Both spellings the loader tries, since the fallback is a second query.
+    assert [body["filter"] for body in transport.search_bodies] == [
+        'attributes.run_name = "Bob\'s dataset"',
+        'tags.`mlflow.runName` = "Bob\'s dataset"',
+    ]
+
+
+def test_loader_leaves_a_backslash_in_a_run_name_alone() -> None:
+    """A backslash needs no escaping: the literal is single-quoted."""
     transport = FakeMlflow(artifacts={"qa.jsonl": b"{}"})
     with _client(transport) as client:
         MlflowDatasetLoader(client).resolve_run(
-            experiment_name="my-custom-datasets", run_name="it's a \\ name"
+            experiment_name="my-custom-datasets", run_name="qa\\release"
         )
     assert transport.search_bodies[0]["filter"] == (
-        "attributes.run_name = 'it\\'s a \\\\ name'"
+        "attributes.run_name = 'qa\\release'"
     )
+
+
+def test_loader_refuses_a_run_name_the_filter_grammar_cannot_express() -> None:
+    """Both quote characters leave no spelling, so name the route that works.
+
+    Searching for something else would report an existing run as missing; the
+    caller is sent to ``run_id`` instead, before any request is made.
+    """
+    transport = FakeMlflow(artifacts={"qa.jsonl": b"{}"})
+    with _client(transport) as client:
+        with pytest.raises(ValueError, match="pass run_id"):
+            MlflowDatasetLoader(client).resolve_run(
+                experiment_name="my-custom-datasets", run_name='it\'s "quoted"'
+            )
+    assert transport.search_bodies == []
 
 
 # ---------------------------------------------------------------------------

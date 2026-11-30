@@ -139,6 +139,29 @@ def test_loader_resolves_by_experiment_and_run_name(
     assert rows == JSONL_ROWS
 
 
+def test_loader_resolves_a_run_name_with_an_apostrophe(
+    client: MlflowClient,
+) -> None:
+    """A quoted run name has to be delimited, not escaped.
+
+    MLflow strips the filter's quotes and does not unescape the value, so the
+    backslash-escaped form would search for a name containing a backslash and
+    report this run as missing. This is the assertion the fake transport cannot
+    make: it checks the filter text, not what MLflow's parser does with it.
+    """
+    experiment_name = f"datasets-{uuid.uuid4().hex[:8]}"
+    experiment_id = client.get_or_create_experiment(experiment_name)
+    run = client.create_run(experiment_id, run_name="Bob's dataset")
+    body = "".join(json.dumps(row) + "\n" for row in JSONL_ROWS).encode()
+    client.upload_artifact(run.run_id, ARTIFACT, body, "application/x-ndjson")
+    client.update_run(run.run_id, status="FINISHED")
+
+    rows = MlflowDatasetLoader(client).load_jsonl(
+        ARTIFACT, experiment_name=experiment_name, run_name="Bob's dataset"
+    )
+    assert rows == JSONL_ROWS
+
+
 def test_loader_reports_a_missing_artifact(
     client: MlflowClient, dataset_run: DatasetRun
 ) -> None:
