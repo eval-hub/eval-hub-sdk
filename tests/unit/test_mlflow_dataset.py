@@ -688,6 +688,23 @@ def test_load_csv_sniffs_the_delimiter() -> None:
     assert rows == [{"q": "hello", "a": "42"}]
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b"q,a\rhello,42\r", [{"q": "hello", "a": "42"}]),
+        (b'q,a\r"one\rtwo",42\r', [{"q": "one\rtwo", "a": "42"}]),
+    ],
+)
+def test_load_csv_reads_carriage_return_records(
+    payload: bytes, expected: list[dict[str, str]]
+) -> None:
+    """A CR-delimited export is valid CSV, including a quoted field with a CR."""
+    transport = FakeMlflow(artifacts={"rows.csv": payload})
+    with _client(transport) as client:
+        rows = MlflowDatasetLoader(client).load_csv("rows.csv", run_id=RUN_ID)
+    assert rows == expected
+
+
 @pytest.mark.parametrize("payload", [b"a,a\n1,2\n", b"q,answer,q\n1,2,3\n"])
 def test_load_csv_refuses_a_repeated_column_name(payload: bytes) -> None:
     """A repeated header name would keep only its last value.

@@ -532,7 +532,11 @@ class MlflowDatasetLoader:
         text = _decode(content, artifact_path)
         if not text.strip():
             return [] if not as_dataframe else _to_dataframe([])
-        reader = csv.reader(io.StringIO(text), dialect=_sniff_dialect(text))
+        # newline="" hands the reader the text untranslated, which is what lets it
+        # treat a bare \r as a record separator and still honour a quoted field
+        # that spans lines. Without it the stream splits only on \n, so a
+        # CR-delimited export arrives as one line and the reader refuses it.
+        reader = csv.reader(io.StringIO(text, newline=""), dialect=_sniff_dialect(text))
         try:
             header = next(reader, None)
             if header is None:
