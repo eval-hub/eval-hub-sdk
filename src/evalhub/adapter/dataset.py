@@ -365,7 +365,12 @@ class MlflowDatasetLoader:
         )
         text = _decode(content, artifact_path)
         rows: list[dict[str, Any]] = []
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        # Split on newlines only. str.splitlines() also breaks on U+2028,
+        # U+2029, \x0b, \x0c and \x85, all of which are legal unescaped inside a
+        # JSON string, so a record containing one would be cut in half and
+        # rejected as malformed. json.loads refuses a real control character
+        # itself, so nothing invalid is admitted by splitting only here.
+        for lineno, line in enumerate(text.split("\n"), start=1):
             if not line.strip():
                 continue
             try:

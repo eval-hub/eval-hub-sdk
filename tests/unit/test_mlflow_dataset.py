@@ -573,6 +573,29 @@ def test_load_jsonl_of_an_empty_artifact_is_an_empty_dataset() -> None:
         assert MlflowDatasetLoader(client).load_jsonl("qa.jsonl", run_id=RUN_ID) == []
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_load_jsonl_allows_a_unicode_separator_inside_a_string(
+    separator: str,
+) -> None:
+    """Only a newline ends a record.
+
+    ``str.splitlines()`` also breaks on U+2028, U+2029 and ``\x85``, which are
+    legal *unescaped* inside a JSON string, so a question containing one was cut
+    in half and reported as malformed JSON. The other characters it treats as
+    line breaks (``\x0b``, ``\x0c``) cannot appear unescaped in JSON at all, so
+    only these three are reachable.
+    """
+    row = {"question": f"a{separator}b"}
+    # ensure_ascii=False keeps the separator literal, which is the case that
+    # breaks: escaped as \u2028 it is a plain six-character escape and always
+    # parsed.
+    payload = (json.dumps(row, ensure_ascii=False) + "\n").encode()
+    transport = FakeMlflow(artifacts={"qa.jsonl": payload})
+    with _client(transport) as client:
+        rows = MlflowDatasetLoader(client).load_jsonl("qa.jsonl", run_id=RUN_ID)
+    assert rows == [row]
+
+
 def test_load_jsonl_names_the_bad_line() -> None:
     transport = FakeMlflow(artifacts={"qa.jsonl": b'{"q": "a"}\nnot json\n'})
     with _client(transport) as client:
