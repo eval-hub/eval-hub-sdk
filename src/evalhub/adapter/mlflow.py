@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -730,24 +730,29 @@ class MlflowClient:
         ``workspaces/{name}/`` prefix only when ``MLFLOW_WORKSPACE`` is set.
         """
         artifact_path = validate_artifact_path(artifact_path)
+        # Percent-encode the caller's path before it is interpolated into a URL:
+        # a '#' would start a fragment, so the GET would ask for everything
+        # before it, and a '?' would turn the rest into a query string. '/' keeps
+        # its meaning as a separator. The server decodes the path again, which is
+        # why validate_artifact_path already refuses a '%2e%2e' that only becomes
+        # '..' after decoding.
+        encoded = quote(artifact_path, safe="/")
         anchor = f"{_ARTIFACTS_API}/"
 
         if artifact_uri.startswith("mlflow-artifacts:/"):
             path = artifact_uri.removeprefix("mlflow-artifacts:/")
             run_root = path.lstrip("/")
-            return f"{_ARTIFACTS_API}/{run_root}/{artifact_path}"
+            return f"{_ARTIFACTS_API}/{run_root}/{encoded}"
 
         if anchor in artifact_uri:
             run_root = artifact_uri.split(anchor, 1)[1].rstrip("/")
-            return f"{_ARTIFACTS_API}/{run_root}/{artifact_path}"
+            return f"{_ARTIFACTS_API}/{run_root}/{encoded}"
 
         if experiment_id and run_id:
             workspace = os.environ.get("MLFLOW_WORKSPACE")
             if workspace:
-                return f"{_ARTIFACTS_API}/workspaces/{workspace}/{experiment_id}/{run_id}/artifacts/{artifact_path}"
-            return (
-                f"{_ARTIFACTS_API}/{experiment_id}/{run_id}/artifacts/{artifact_path}"
-            )
+                return f"{_ARTIFACTS_API}/workspaces/{workspace}/{experiment_id}/{run_id}/artifacts/{encoded}"
+            return f"{_ARTIFACTS_API}/{experiment_id}/{run_id}/artifacts/{encoded}"
 
         raise ValueError(
             f"Cannot resolve artifact upload path from artifact_uri={artifact_uri!r}; "

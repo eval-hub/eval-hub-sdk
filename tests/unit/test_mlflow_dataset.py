@@ -190,7 +190,10 @@ class FakeMlflow(httpx.BaseTransport):
             return httpx.Response(200, json={"files": files, "root_uri": "root"})
 
         if "/mlflow-artifacts/artifacts/" in path:
-            self.artifact_paths.append(path)
+            # httpx decodes url.path, so routing and artifact-name matching use
+            # the decoded form; raw_path is what actually went on the wire, which
+            # is where percent-encoding is visible.
+            self.artifact_paths.append(request.url.raw_path.decode("ascii"))
             if self.redirect and not self._served_redirect:
                 self._served_redirect = True
                 return httpx.Response(
@@ -293,6 +296,23 @@ def test_download_follows_the_object_store_redirect() -> None:
     assert transport.artifact_paths == [
         "/api/2.0/mlflow-artifacts/artifacts/workspaces/ws/7/run-1/artifacts"
         "/qa.jsonl"
+    ]
+
+
+def test_download_encodes_a_path_that_would_change_the_url() -> None:
+    """'#' starts a fragment and '?' a query, so both have to be encoded.
+
+    Neither character is refused by the path validator, and interpolating the
+    path as it stands made ``datasets/qa#v2.jsonl`` request ``datasets/qa``.
+    """
+    transport = FakeMlflow(artifacts={"qa#v2.jsonl": b"hash", "a b.jsonl": b"space"})
+    with _client(transport) as client:
+        assert client.download_artifact(RUN_ID, "qa#v2.jsonl") == b"hash"
+        assert client.download_artifact(RUN_ID, "a b.jsonl") == b"space"
+    prefix = "/api/2.0/mlflow-artifacts/artifacts/workspaces/ws/7/run-1/artifacts/"
+    assert transport.artifact_paths == [
+        f"{prefix}qa%23v2.jsonl",
+        f"{prefix}a%20b.jsonl",
     ]
 
 
