@@ -20,6 +20,7 @@ Run it with::
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -52,10 +53,22 @@ class DatasetRun:
     experiment_name: str
 
 
-@pytest.fixture(scope="module")
-def client(mlflow_server: str) -> Iterator[MlflowClient]:
-    # Every MLFLOW_* variable is left alone here: the fixture already removed
-    # them from the server's environment, and the client takes the URI directly.
+@pytest.fixture
+def client(
+    mlflow_server: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[MlflowClient]:
+    """A client for the fixture's server, with no inherited deployment settings.
+
+    ``_start_mlflow`` removes every MLFLOW_* variable from the server's
+    environment, so one left in this process would test a pair that cannot exist
+    together: MLFLOW_WORKSPACE adds an ``X-MLFLOW-WORKSPACE`` header and a
+    ``workspaces/{name}/`` path segment to every request, and the
+    workspace-disabled server rejects both, so dataset setup fails for anyone who
+    has it exported. The workspace tests build their own client and pass the
+    header explicitly, so they keep testing what they mean to.
+    """
+    for name in [key for key in os.environ if key.startswith("MLFLOW_")]:
+        monkeypatch.delenv(name, raising=False)
     with MlflowClient(tracking_uri=mlflow_server) as mlflow:
         yield mlflow
 
