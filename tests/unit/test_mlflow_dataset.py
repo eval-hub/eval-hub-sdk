@@ -403,6 +403,26 @@ def test_search_runs_stops_at_the_last_page() -> None:
     ]
 
 
+def test_search_runs_keeps_the_ordering_on_every_page() -> None:
+    """An iterator of order clauses must not be consumed by the first page.
+
+    ``order_by`` is typed as an iterable, so a caller can hand over a generator;
+    building the body inside the loop would then leave the later pages without
+    an ordering, and MLflow would apply its own default (descending start_time).
+    """
+    page = [_run(run_id=f"run-{index}") for index in range(2)]
+    transport = FakeMlflow(pages=[page, page, page])
+    with _client(transport) as client:
+        client.search_runs(
+            ["7"], max_results=5, order_by=(c for c in ["attributes.start_time ASC"])
+        )
+    assert [body.get("order_by") for body in transport.search_bodies] == [
+        ["attributes.start_time ASC"],
+        ["attributes.start_time ASC"],
+        ["attributes.start_time ASC"],
+    ]
+
+
 def test_search_runs_rejects_empty_arguments() -> None:
     with _client(FakeMlflow()) as client:
         with pytest.raises(ValueError, match="experiment_id"):

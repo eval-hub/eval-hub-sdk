@@ -670,6 +670,10 @@ class MlflowClient:
 
         runs: list[RunInfo] = []
         page_token = ""
+        # Materialised once: an iterator over the order clauses would be consumed
+        # by the first request, so the later pages would be ordered by MLflow's
+        # default (descending start_time) instead of what the caller asked for.
+        ordering = list(order_by)
         while True:
             body: dict[str, Any] = {
                 "experiment_ids": ids,
@@ -677,7 +681,6 @@ class MlflowClient:
             }
             if filter_string:
                 body["filter"] = filter_string
-            ordering = list(order_by)
             if ordering:
                 body["order_by"] = ordering
             if page_token:
