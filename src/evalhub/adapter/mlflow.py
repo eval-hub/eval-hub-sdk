@@ -876,9 +876,13 @@ class MlflowClient:
                 # problem.
                 raw = _read_error_body(resp)
                 try:
-                    body = json.loads(raw)
+                    decoded = json.loads(raw)
                 except Exception:
-                    body = {}
+                    decoded = None
+                # JSON is not necessarily an object: `[]`, `null` and a bare
+                # number all decode, and .get() on them would surface as an
+                # AttributeError rather than the API error the caller handles.
+                body = decoded if isinstance(decoded, dict) else {}
                 raise MLflowAPIError(
                     status_code=resp.status_code,
                     error_code=body.get("error_code", "UNKNOWN"),

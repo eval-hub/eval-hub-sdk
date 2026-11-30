@@ -105,6 +105,7 @@ class FakeMlflow(httpx.BaseTransport):
         fail_midway: bool = False,
         omit_content_length: bool = False,
         error_body_blocks: int = 0,
+        error_body: bytes | None = None,
     ) -> None:
         self.artifacts = artifacts or {}
         self.runs = runs if runs is not None else [_run()]
@@ -118,6 +119,7 @@ class FakeMlflow(httpx.BaseTransport):
         self.fail_midway = fail_midway
         self.omit_content_length = omit_content_length
         self.error_body_blocks = error_body_blocks
+        self.error_body = error_body
         self.error_body_stream: _CountingStream | None = None
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
         self.search_bodies: list[dict[str, Any]] = []
@@ -203,6 +205,8 @@ class FakeMlflow(httpx.BaseTransport):
             if path.endswith("/signed/artifact"):
                 return httpx.Response(200, content=b"from-the-bucket")
             if self.artifact_status != 200:
+                if self.error_body is not None:
+                    return httpx.Response(self.artifact_status, content=self.error_body)
                 if self.error_body_blocks:
                     # No Content-Length: the point is to see how much of the
                     # stream the client pulls, not how much the server declares.
@@ -351,6 +355,24 @@ def test_error_body_is_read_only_up_to_the_limit() -> None:
     assert (
         served <= _ERROR_BODY_LIMIT + 65536
     ), f"read {served} bytes of an error body; the limit is {_ERROR_BODY_LIMIT}"
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"null", b"5", b'"text"'])
+def test_a_non_object_error_body_still_raises_the_api_error(
+    payload: bytes,
+) -> None:
+    """A JSON body that is not an object must not raise from the error path.
+
+    ``json.loads`` accepts ``[]``, ``null`` and numbers, and ``.get()`` on those
+    raised AttributeError, which bypassed the caller's 404 handling and reported
+    an API failure as a programming error.
+    """
+    transport = FakeMlflow(artifact_status=404, error_body=payload)
+    with _client(transport) as client:
+        with pytest.raises(MLflowAPIError) as excinfo:
+            client.download_artifact(RUN_ID, "qa.jsonl")
+    assert excinfo.value.status_code == 404
+    assert excinfo.value.error_code == "UNKNOWN"
 
 
 def test_download_accepts_any_content_type() -> None:
