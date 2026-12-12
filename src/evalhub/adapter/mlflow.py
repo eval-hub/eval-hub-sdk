@@ -181,6 +181,7 @@ class MLflowAPIError(Exception):
     def __init__(self, status_code: int, error_code: str, message: str) -> None:
         self.status_code = status_code
         self.error_code = error_code
+        self.message = message
         super().__init__(f"[{error_code}] {message} (HTTP {status_code})")
 
 
@@ -1250,7 +1251,8 @@ class TracesNamespace:
         """Search traces via ``GET /api/2.0/mlflow/traces``.
 
         Returns (traces, next_page_token).  Token is ``None`` when there
-        are no more pages.
+        are no more pages. Legacy traces may appear in search results
+        even when their spans are unavailable to :meth:`get`.
         """
         params: dict[str, str] = {
             "experiment_ids": ",".join(experiment_ids),
@@ -1280,10 +1282,25 @@ class TracesNamespace:
             compatibility with existing callers and will be removed in a
             future release.
         """
-        data = self._client._get_v3(
-            "/traces/get",
-            {"trace_id": request_id},
-        )
+        try:
+            data = self._client._get_v3(
+                "/traces/get",
+                {"trace_id": request_id},
+            )
+        except MLflowAPIError as exc:
+            if (
+                exc.status_code == 500
+                and exc.error_code == "INTERNAL_ERROR"
+                and exc.message == "Trace data not stored in tracking store"
+            ):
+                raise MLflowAPIError(
+                    exc.status_code,
+                    exc.error_code,
+                    "Trace data is unavailable in the MLflow v3 trace store. "
+                    "For traces written through the legacy API, record them again "
+                    "using OTLP or client.traces.create().",
+                ) from exc
+            raise
         return _parse_trace(data)
 
     def create(
