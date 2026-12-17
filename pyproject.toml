@@ -212,7 +212,7 @@ dev = [
     "eval-hub-server",
     "fastapi>=0.124.4",
     "httpx>=0.28.1",
-    "mlflow==3.10.*",
+    "mlflow>=3.10,<3.19",
     "mypy>=1.19.1",
     "olot>=0.1.15",
     "oras>=0.2.39",
