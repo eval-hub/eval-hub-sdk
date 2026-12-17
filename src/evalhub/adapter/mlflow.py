@@ -449,14 +449,61 @@ class MlflowClient:
 
     # -- low-level HTTP -----------------------------------------------------
 
+    @staticmethod
+    def _retry_tracking_request(
+        request: Callable[[], httpx.Response], path: str, *, replay_safe: bool
+    ) -> httpx.Response:
+        # A connection failure occurs before an HTTP request is sent. A lost
+        # response or gateway error can occur after MLflow committed a write.
+        retryable_errors: tuple[type[httpx.TransportError], ...] = (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+        )
+        if replay_safe:
+            retryable_errors += (
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.WriteError,
+                httpx.WriteTimeout,
+                httpx.RemoteProtocolError,
+            )
+
+        for delay in (0.25, 0.5):
+            try:
+                response = request()
+            except retryable_errors as exc:
+                logger.warning("Retrying MLflow %s after %s", path, type(exc).__name__)
+            else:
+                if not replay_safe or response.status_code not in (502, 503, 504):
+                    return response
+                logger.warning(
+                    "Retrying MLflow %s after HTTP %d", path, response.status_code
+                )
+                response.close()
+            time.sleep(delay)
+        return request()
+
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         url = f"{self._tracking_uri}{_API}{path}"
-        resp = self._client.post(url, json=body)
+        if path in ("/runs/create", "/runs/log-batch", "/runs/update"):
+            resp = self._retry_tracking_request(
+                lambda: self._client.post(url, json=body),
+                path,
+                replay_safe=path == "/runs/update",
+            )
+        else:
+            resp = self._client.post(url, json=body)
         return self._handle(resp)
 
     def _get(self, path: str, params: dict[str, str]) -> dict[str, Any]:
         url = f"{self._tracking_uri}{_API}{path}"
-        resp = self._client.get(url, params=params)
+        if path == "/experiments/get-by-name":
+            resp = self._retry_tracking_request(
+                lambda: self._client.get(url, params=params), path, replay_safe=True
+            )
+        else:
+            resp = self._client.get(url, params=params)
         return self._handle(resp)
 
     def _get_v3(self, path: str, params: dict[str, str]) -> dict[str, Any]:
