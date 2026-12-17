@@ -2,10 +2,12 @@
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from evalhub.adapter.mlflow import (
+    MLflowAPIError,
     MlflowClient,
     TracesNamespace,
     _parse_trace,
@@ -237,6 +239,50 @@ def test_search_traces_no_results() -> None:
     traces, token = ns.search(experiment_ids=["1"])
     assert traces == []
     assert token is None
+
+
+# -- TracesNamespace.get ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "message", "expect_guidance"),
+    [
+        (500, "INTERNAL_ERROR", "Trace data not stored in tracking store", True),
+        (500, "INTERNAL_ERROR", "Database is unavailable", False),
+        (404, "INTERNAL_ERROR", "Trace data not stored in tracking store", False),
+        (500, "UNKNOWN", "Trace data not stored in tracking store", False),
+        (
+            500,
+            "INTERNAL_ERROR",
+            "Trace data not stored in tracking store: other error",
+            False,
+        ),
+    ],
+)
+def test_get_trace_preserves_errors_and_explains_missing_v3_data(
+    status: int, code: str, message: str, expect_guidance: bool
+) -> None:
+    response = httpx.Response(status, json={"error_code": code, "message": message})
+
+    with MlflowClient(tracking_uri="https://mlflow.example.test") as client:
+        with patch.object(client._client, "get", return_value=response) as get:
+            with pytest.raises(MLflowAPIError) as caught:
+                client.traces.get("tr-legacy")
+
+    get.assert_called_once_with(
+        "https://mlflow.example.test/api/3.0/mlflow/traces/get",
+        params={"trace_id": "tr-legacy"},
+    )
+    assert caught.value.status_code == status
+    assert caught.value.error_code == code
+    raw_error = f"[{code}] {message} (HTTP {status})"
+    if expect_guidance:
+        assert "v3 trace store" in str(caught.value)
+        assert "traces.create()" in str(caught.value)
+        assert str(caught.value.__cause__) == raw_error
+    else:
+        assert str(caught.value) == raw_error
+        assert caught.value.__cause__ is None
 
 
 # -- TracesNamespace.materialize --------------------------------------------
